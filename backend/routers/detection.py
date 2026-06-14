@@ -35,7 +35,47 @@ def list_categories(db: Session = Depends(get_db)):
     ]
 
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+
+class GoldenProfileBuildRequest(BaseModel):
+    include_llm: bool = False
+
+
+class ToleranceUpdateRequest(BaseModel):
+    contour_area_tolerance_pct: float | None = None
+    color_delta_e_max: float | None = None
+    min_defect_size_px: int | None = None
+    template_match_min: float | None = None
+    ssim_min: float | None = None
+    contour_iou_min: float | None = None
+    fusion_threshold: float | None = None
+
+
+class CategoryChecksUpdateRequest(BaseModel):
+    checks: dict[str, bool] = Field(default_factory=dict)
+
+
+def _golden_profile_response(session: InspectionSession, category_name: str = "") -> dict:
+    profile = json.loads(session.golden_profile_json) if session.golden_profile_json else None
+    summary = None
+    if profile:
+        from engines.analysis.golden_profile import build_profile_summary
+
+        summary = build_profile_summary(profile)
+    tolerances = json.loads(session.tolerance_config_json) if session.tolerance_config_json else None
+    checks = json.loads(session.category_checks_json) if session.category_checks_json else None
+    llm_text = json.loads(session.llm_text_profile_json) if session.llm_text_profile_json else None
+    return {
+        "status": session.golden_profile_status or "none",
+        "error": session.golden_profile_error,
+        "summary": summary,
+        "profile": profile,
+        "tolerances": tolerances,
+        "category_checks": checks,
+        "llm_text_profile": llm_text,
+        "category_name": category_name,
+    }
 
 
 class CategoryAlgorithmAssignment(BaseModel):
@@ -107,6 +147,141 @@ async def detect_product_category(image: UploadFile = File(...), db: Session = D
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@router.post("/golden-profile/preview")
+async def preview_golden_profile(
+    image: UploadFile = File(...),
+    include_llm: bool = Form(False),
+    db: Session = Depends(get_db),
+):
+    """Build golden profile from uploaded reference before session start."""
+    import tempfile
+
+    config = get_settings_dict(db)
+    content = await image.read()
+    suffix = os.path.splitext(image.filename or "ref.jpg")[1] or ".jpg"
+    with tempfile.TemporaryDirectory() as tmp:
+        img_path = os.path.join(tmp, f"ref{suffix}")
+        with open(img_path, "wb") as f:
+            f.write(content)
+        from engines.analysis.golden_profile import build_golden_profile
+        from category_tolerances import default_category_checks_json, get_tolerance_defaults
+
+        try:
+            result = build_golden_profile(
+                img_path,
+                os.path.join(tmp, "golden"),
+                include_llm=include_llm,
+                api_key=str(config.get("openai_api_key") or "") or None,
+                model_name=str(config.get("openai_model_name", "gpt-4o")),
+            )
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e)) from e
+
+        cat_name = result.summary.get("category_name", "Others")
+        tolerances = get_tolerance_defaults(cat_name)
+        checks = default_category_checks_json(cat_name)
+        return {
+            "status": "ready",
+            "summary": result.summary,
+            "profile": result.profile,
+            "tolerances": tolerances,
+            "category_checks": checks,
+            "llm_text_profile": result.llm_text_profile,
+        }
+
+
+@router.post("/sessions/{session_id}/golden-profile")
+def build_session_golden_profile(
+    session_id: int,
+    body: GoldenProfileBuildRequest | None = None,
+    db: Session = Depends(get_db),
+):
+    session = db.query(InspectionSession).filter(InspectionSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    ref_path = session.cropped_reference_path or session.reference_image_path
+    if not ref_path or not os.path.isfile(ref_path):
+        raise HTTPException(status_code=400, detail="Reference image not found")
+
+    session.golden_profile_status = "building"
+    session.golden_profile_error = None
+    db.commit()
+
+    config = get_settings_dict(db)
+    include_llm = body.include_llm if body else False
+    golden_dir = os.path.join(session_upload_dir(session_id), "golden")
+    from engines.analysis.golden_profile import build_golden_profile
+    from category_tolerances import default_category_checks_json, get_tolerance_defaults
+
+    try:
+        result = build_golden_profile(
+            ref_path,
+            golden_dir,
+            include_llm=include_llm,
+            api_key=str(config.get("openai_api_key") or "") or None,
+            model_name=str(config.get("openai_model_name", "gpt-4o")),
+        )
+        cat_name = result.summary.get("category_name", session.detected_category or "Others")
+        session.golden_profile_json = json.dumps(result.profile)
+        session.golden_profile_status = "ready"
+        session.llm_text_profile_json = json.dumps(result.llm_text_profile) if result.llm_text_profile else None
+        session.detected_category = cat_name
+        if not session.tolerance_config_json:
+            session.tolerance_config_json = json.dumps(get_tolerance_defaults(cat_name))
+        if not session.category_checks_json:
+            session.category_checks_json = json.dumps(default_category_checks_json(cat_name))
+        db.commit()
+        db.refresh(session)
+        category = db.query(ProductCategory).filter(ProductCategory.name == cat_name).first()
+        if category and not session.category_id:
+            session.category_id = category.id
+            db.commit()
+        return _golden_profile_response(session, cat_name)
+    except Exception as e:
+        session.golden_profile_status = "error"
+        session.golden_profile_error = str(e)
+        db.commit()
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@router.get("/sessions/{session_id}/golden-profile")
+def get_session_golden_profile(session_id: int, db: Session = Depends(get_db)):
+    session = db.query(InspectionSession).filter(InspectionSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    category = db.query(ProductCategory).filter(ProductCategory.id == session.category_id).first()
+    cat_name = category.name if category else (session.detected_category or "")
+    return _golden_profile_response(session, cat_name)
+
+
+@router.patch("/sessions/{session_id}/tolerances")
+def patch_session_tolerances(session_id: int, body: ToleranceUpdateRequest, db: Session = Depends(get_db)):
+    session = db.query(InspectionSession).filter(InspectionSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    current = json.loads(session.tolerance_config_json) if session.tolerance_config_json else {}
+    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    current.update(updates)
+    session.tolerance_config_json = json.dumps(current)
+    db.commit()
+    return {"tolerances": current}
+
+
+@router.patch("/sessions/{session_id}/category-checks")
+def patch_session_category_checks(session_id: int, body: CategoryChecksUpdateRequest, db: Session = Depends(get_db)):
+    session = db.query(InspectionSession).filter(InspectionSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    current = json.loads(session.category_checks_json) if session.category_checks_json else {}
+    current.update(body.checks)
+    session.category_checks_json = json.dumps(current)
+    db.commit()
+    return {"category_checks": current}
+
+
 @router.post("/sessions", response_model=SessionCreateResponse)
 async def create_session(
     reference_image: UploadFile = File(...),
@@ -114,6 +289,9 @@ async def create_session(
     category_id: int | None = Form(None),
     input_mode: str | None = Form(None),
     detected_category: str | None = Form(None),
+    golden_profile_json: str | None = Form(None),
+    tolerance_config_json: str | None = Form(None),
+    category_checks_json: str | None = Form(None),
     db: Session = Depends(get_db),
 ):
     from session_utils import detect_input_type_from_mime, detect_category_heuristic
@@ -157,6 +335,25 @@ async def create_session(
         import cv2
 
         cv2.imwrite(session.cropped_reference_path, cropped_ref)
+
+    if golden_profile_json:
+        try:
+            profile = json.loads(golden_profile_json)
+            session.golden_profile_json = golden_profile_json
+            session.golden_profile_status = "ready"
+            if profile.get("category", {}).get("name"):
+                session.detected_category = profile["category"]["name"]
+        except json.JSONDecodeError:
+            session.golden_profile_status = "none"
+    if tolerance_config_json:
+        session.tolerance_config_json = tolerance_config_json
+    elif golden_profile_json:
+        from category_tolerances import get_tolerance_defaults
+
+        cat = session.detected_category or "Others"
+        session.tolerance_config_json = json.dumps(get_tolerance_defaults(cat))
+    if category_checks_json:
+        session.category_checks_json = category_checks_json
 
     db.commit()
     db.refresh(session)

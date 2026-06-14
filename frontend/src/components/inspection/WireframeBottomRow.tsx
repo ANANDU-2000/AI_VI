@@ -4,6 +4,7 @@ import DetectionTable from '../DetectionTable';
 import DetectionResultSlot, { GoldenReferencePanel } from './DetectionResultSlot';
 import type { Detection, Ticket } from '../../types';
 import type { ProductRun } from '../../utils/productRuns';
+import { llmIncrementalBoxes } from '../../utils/differenceSummary';
 import { mergeDetectionBoxes } from '../../utils/selectDetectionBoxes';
 
 interface WireframeBottomRowProps {
@@ -43,6 +44,14 @@ export default function WireframeBottomRow({
     : [];
   const mergedBoxes = latest ? mergeDetectionBoxes(runBatch.length > 0 ? runBatch : [latest.fusion]) : [];
   const regionCount = mergedBoxes.filter((b) => b.color === 'red' && b.w < 9000).length;
+  const alignmentParams = latest?.fusion.parameters?.alignment as { alignment_ok?: boolean } | undefined;
+  const runMetricsParams = latest?.fusion.parameters?.run_metrics as { alignment_ok?: boolean } | undefined;
+  const alignmentOk = Boolean(alignmentParams?.alignment_ok ?? runMetricsParams?.alignment_ok);
+  const ruleBatch = runBatch.filter((d) => d.algorithm_id !== 'openai_vision' && d.algorithm_id !== 'gemini_vision');
+  const llmBatch = runBatch.filter((d) => ['openai_vision', 'gemini_vision'].includes(d.algorithm_id));
+  const ruleBoxes = ruleBatch.flatMap((d) => d.bounding_boxes ?? []).filter((b) => b.color === 'red' && b.w < 9000);
+  const llmBoxes = llmBatch.flatMap((d) => d.bounding_boxes ?? []).filter((b) => b.color === 'red' && b.w < 9000);
+  const llmExtra = llmIncrementalBoxes(ruleBoxes, llmBoxes);
 
   return (
     <Grid12 className="inspection-bottom-row" style={{ height: '100%', minHeight: 0 }}>
@@ -59,6 +68,7 @@ export default function WireframeBottomRow({
           allDetections={detections}
           boxes={mergedBoxes}
           regionCount={regionCount}
+          alignmentOk={alignmentOk}
         />
       </GridCol>
       <GridCol span={3}>
@@ -83,6 +93,7 @@ export default function WireframeBottomRow({
           selected={selectedRunId === latest?.runId}
           onClick={onSelectRun}
           allDetections={detections}
+          boxes={llmExtra.length > 0 ? llmExtra : undefined}
         />
       </GridCol>
     </Grid12>

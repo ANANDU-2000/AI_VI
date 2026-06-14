@@ -37,6 +37,12 @@ def migrate_schema() -> None:
         "ALTER TABLE tickets ADD COLUMN owner_team VARCHAR(100)",
         "ALTER TABLE inspection_sessions ADD COLUMN cropped_reference_path VARCHAR(500)",
         "ALTER TABLE inspection_sessions ADD COLUMN reference_crop_box TEXT",
+        "ALTER TABLE inspection_sessions ADD COLUMN golden_profile_json TEXT",
+        "ALTER TABLE inspection_sessions ADD COLUMN golden_profile_status VARCHAR(20) DEFAULT 'none'",
+        "ALTER TABLE inspection_sessions ADD COLUMN golden_profile_error TEXT",
+        "ALTER TABLE inspection_sessions ADD COLUMN tolerance_config_json TEXT",
+        "ALTER TABLE inspection_sessions ADD COLUMN category_checks_json TEXT",
+        "ALTER TABLE inspection_sessions ADD COLUMN llm_text_profile_json TEXT",
         "ALTER TABLE inspection_runs ADD COLUMN aligned_image_path VARCHAR(500)",
     ]
     with engine.connect() as conn:

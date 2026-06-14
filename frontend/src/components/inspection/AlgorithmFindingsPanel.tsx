@@ -108,6 +108,8 @@ interface AlgorithmFindingsPanelProps {
   connected?: boolean;
   hasReference?: boolean;
   onLlmClick?: (d: Detection) => void;
+  alignmentOk?: boolean;
+  templateMatchScore?: number | null;
 }
 
 function PreInspectPanel({
@@ -198,6 +200,8 @@ export default function AlgorithmFindingsPanel({
   connected,
   hasReference,
   onLlmClick,
+  alignmentOk,
+  templateMatchScore,
 }: AlgorithmFindingsPanelProps) {
   const hasRun = runId != null && detections.some((d) => d.inspection_run_id === runId);
 
@@ -235,6 +239,12 @@ export default function AlgorithmFindingsPanel({
       </div>
 
       <SummaryRow summary={summary} />
+
+      {alignmentOk === false && (
+        <p style={{ fontSize: 10, color: theme.colors.fail, margin: '0 0 8px' }}>
+          Alignment failed — template match {templateMatchScore != null ? templateMatchScore.toFixed(2) : '—'}
+        </p>
+      )}
 
       {summary.shape_labels.length > 0 && (
         <p style={{ fontSize: 9, color: theme.colors.textMuted, margin: '0 0 8px' }}>

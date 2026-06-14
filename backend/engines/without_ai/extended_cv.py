@@ -1,5 +1,6 @@
 """Additional classical CV algorithms for the AIVI registry."""
 
+import os
 import time
 from typing import Any
 
@@ -51,11 +52,23 @@ def run_canny_edge(reference: np.ndarray, frame: np.ndarray, config: dict) -> De
         return _timed(err, start)
     low = int(config.get("low_threshold", 80))
     high = int(config.get("high_threshold", 180))
-    min_area = int(config.get("min_defect_area", 400))
+    min_area = int(config.get("min_defect_area", config.get("min_defect_size_px", 400)))
+    profile = config.get("golden_profile") or {}
+    edge_path = (profile.get("edges") or {}).get("edge_map_path")
     ref_gray = cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY)
     aln_gray = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
-    diff = cv2.absdiff(ref_gray, aln_gray)
-    edges = cv2.Canny(diff, low, high)
+    if edge_path and os.path.isfile(str(edge_path)):
+        ref_edges = cv2.imread(str(edge_path), cv2.IMREAD_GRAYSCALE)
+        if ref_edges is not None:
+            ref_edges = cv2.resize(ref_edges, (aln_gray.shape[1], aln_gray.shape[0]))
+            cap_edges = cv2.Canny(aln_gray, low, high)
+            edges = cv2.bitwise_xor(ref_edges, cap_edges)
+        else:
+            diff = cv2.absdiff(ref_gray, aln_gray)
+            edges = cv2.Canny(diff, low, high)
+    else:
+        diff = cv2.absdiff(ref_gray, aln_gray)
+        edges = cv2.Canny(diff, low, high)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     edges = cv2.morphologyEx(edges, cv2.MORPH_OPEN, kernel)
     contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -97,31 +110,61 @@ def run_contour_analysis(reference: np.ndarray, frame: np.ndarray, config: dict)
     aligned, align_params, err = _aligned_or_error(reference, frame, "contour_analysis", "Contour Analysis")
     if err:
         return _timed(err, start)
+    profile = config.get("golden_profile") or {}
+    shape = profile.get("shape", {})
+    tol_pct = float(config.get("contour_area_tolerance_pct", 5.0))
     min_area = int(config.get("min_contour_area", config.get("min_defect_area", 100)))
     epsilon = float(config.get("epsilon", 0.02))
     ref_gray = cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY)
     aln_gray = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
-    _, ref_bin = cv2.threshold(ref_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     _, aln_bin = cv2.threshold(aln_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    ref_cnts, _ = cv2.findContours(ref_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     aln_cnts, _ = cv2.findContours(aln_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    ref_areas = sorted([cv2.contourArea(c) for c in ref_cnts if cv2.contourArea(c) > min_area], reverse=True)
+    ref_area = float(shape.get("pixel_area") or 0)
+    ref_sides = int(shape.get("side_count") or 0)
+    ref_solidity = float(shape.get("solidity") or 1.0)
+    ref_aspect = float(shape.get("aspect_ratio") or 1.0)
     boxes: list[BoundingBox] = []
-    for c in aln_cnts:
-        area = cv2.contourArea(c)
-        if area < min_area:
-            continue
-        peri = cv2.arcLength(c, True)
-        approx = cv2.approxPolyDP(c, epsilon * peri, True)
-        if ref_areas and abs(area - ref_areas[0]) / ref_areas[0] > 0.15:
-            x, y, w, h = cv2.boundingRect(c)
+    cap_sides = 0
+    cap_area = 0.0
+    if aln_cnts:
+        largest = max(aln_cnts, key=cv2.contourArea)
+        cap_area = float(cv2.contourArea(largest))
+        peri = cv2.arcLength(largest, True)
+        approx = cv2.approxPolyDP(largest, epsilon * peri, True)
+        cap_sides = len(approx)
+        hull = cv2.convexHull(largest)
+        cap_solidity = float(cv2.contourArea(largest) / max(cv2.contourArea(hull), 1))
+        rect = cv2.minAreaRect(largest)
+        rw, rh = rect[1]
+        cap_aspect = float(max(rw, rh) / max(min(rw, rh), 1e-6))
+        fail = False
+        if ref_area > 0 and abs(cap_area - ref_area) / ref_area * 100 > tol_pct:
+            fail = True
+        if ref_sides > 0 and cap_sides != ref_sides:
+            fail = True
+        if ref_solidity > 0 and abs(cap_solidity - ref_solidity) > 0.08:
+            fail = True
+        if ref_aspect > 0 and abs(cap_aspect - ref_aspect) / ref_aspect > 0.12:
+            fail = True
+        if fail:
+            x, y, w, h = cv2.boundingRect(largest)
             boxes.append(BoundingBox(x=x, y=y, w=w, h=h, label="SHAPE", color="red"))
-        elif len(approx) != len(cv2.approxPolyDP(c, epsilon * peri, True)):
+    else:
+        for c in aln_cnts:
+            area = cv2.contourArea(c)
+            if area < min_area:
+                continue
             x, y, w, h = cv2.boundingRect(c)
             boxes.append(BoundingBox(x=x, y=y, w=w, h=h, label="SHAPE", color="red"))
     verdict = "FAIL" if boxes else "PASS"
     if verdict == "PASS":
         boxes = [BoundingBox(x=0, y=0, w=reference.shape[1], h=reference.shape[0], label="PASS", color="green")]
+    metrics = {
+        "side_count_ref": ref_sides,
+        "side_count_cap": cap_sides,
+        "area_diff_pct": abs(cap_area - ref_area) / ref_area * 100 if ref_area > 0 else 0,
+        "angle_delta": 0,
+    }
     return _timed(
         DetectionResult(
             algorithm_id="contour_analysis",
@@ -130,7 +173,7 @@ def run_contour_analysis(reference: np.ndarray, frame: np.ndarray, config: dict)
             confidence=0.85 if verdict == "PASS" else 0.4,
             bounding_boxes=boxes,
             annotated_image_b64=_encode_image(_draw_boxes(aligned, boxes)),
-            parameters={"defect_count": len(boxes), **align_params},
+            parameters={"defect_count": len([b for b in boxes if b.color == "red"]), "metrics": metrics, **align_params},
         ),
         start,
     )
@@ -237,7 +280,7 @@ def run_blob_detection(reference: np.ndarray, frame: np.ndarray, config: dict) -
     aligned, align_params, err = _aligned_or_error(reference, frame, "blob_detection", "Blob Detection")
     if err:
         return _timed(err, start)
-    min_area = float(config.get("min_area", 50))
+    min_area = float(config.get("min_area", config.get("min_defect_size_px", 50)))
     max_area = float(config.get("max_area", 5000))
     aln_gray = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
     ref_gray = cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY)

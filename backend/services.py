@@ -15,7 +15,7 @@ from db_models import Detection, InspectionRun, InspectionSession, ProductCatego
 from engines.analysis.auto_crop import apply_crop_box, auto_crop_product, crop_box_to_dict
 from engines.analysis.diff_heatmap import extract_diff_boxes, generate_diff_and_heatmap
 from engines.fusion.confidence_engine import fuse_results, LLM_ALGO_IDS
-from engines.without_ai.rule_based import _align_orb
+from engines.without_ai.rule_based import _align_orb, align_with_template_gate
 from engines.with_ai.llm_explain import run_llm_explain
 from engines.without_ai.algorithm_registry import RULE_ALGORITHMS, run_algorithm
 from session_utils import detect_category_heuristic
@@ -322,11 +322,31 @@ def run_inspection(
         session.detected_category = detected
         config["product_category"] = detected
 
+    if session.golden_profile_json:
+        try:
+            config["golden_profile"] = json.loads(session.golden_profile_json)
+        except json.JSONDecodeError:
+            config["golden_profile"] = None
+    if session.tolerance_config_json:
+        try:
+            tolerances = json.loads(session.tolerance_config_json)
+            config.update(tolerances)
+        except json.JSONDecodeError:
+            tolerances = {}
+    else:
+        tolerances = {}
+
+    import time as _time
+
+    inspect_start = _time.perf_counter()
     upload_dir = session_upload_dir(session.id)
     cropped_frame, crop_box, cropped_image_path = _prepare_inspection_frame(session, frame, upload_dir, save_images)
     raw_path = save_image(frame, upload_dir, "raw") if save_images else None
 
-    aligned_frame, _align_params = _align_orb(reference, cropped_frame)
+    aligned_frame, alignment_info = align_with_template_gate(reference, cropped_frame, config)
+    if aligned_frame is None:
+        aligned_frame, _ = _align_orb(reference, cropped_frame)
+        alignment_info = alignment_info or {"alignment_ok": False, "match_score": 0.0}
     aligned_image_path = None
     if save_images and aligned_frame is not None:
         aligned_image_path = save_image(aligned_frame, upload_dir, "aligned")
@@ -336,7 +356,7 @@ def run_inspection(
     compare_frame = aligned_frame if aligned_frame is not None else cropped_frame
     diff_boxes = extract_diff_boxes(reference, compare_frame, min_area=int(config.get("min_defect_area", 50) // 2 or 50))
     if save_images:
-        diff_img, heat_img = generate_diff_and_heatmap(reference, cropped_frame)
+        diff_img, heat_img = generate_diff_and_heatmap(reference, compare_frame)
         diff_path = save_image(diff_img, upload_dir, "diff")
         heatmap_path = save_image(heat_img, upload_dir, "heat")
 
@@ -346,7 +366,8 @@ def run_inspection(
 
     algo_results: list[DetectionResult] = []
     for algo_id in algos:
-        result = run_algorithm(algo_id, reference, cropped_frame, config)
+        compare_input = compare_frame if compare_frame is not None else cropped_frame
+        result = run_algorithm(algo_id, reference, compare_input, config)
         if not config.get("openai_api_key") and algo_id == "openai_vision":
             result.parameters["error_code"] = "OPENAI_KEY_MISSING"
         defect_type = _extract_defect_type(result)
@@ -376,6 +397,20 @@ def run_inspection(
     fusion["diff_region_count"] = len(diff_boxes)
     comparison_summary = _build_comparison_summary(algo_results, fusion["bounding_boxes"], diff_boxes)
     fusion["comparison_summary"] = comparison_summary
+
+    from engines.analysis.profile_compare import build_run_metrics, merge_region_findings
+
+    profile = config.get("golden_profile")
+    product_area = float((profile or {}).get("shape", {}).get("pixel_area") or reference.shape[0] * reference.shape[1])
+    process_ms = int((_time.perf_counter() - inspect_start) * 1000)
+    region_findings = merge_region_findings(algo_results, product_area)
+    run_metrics = build_run_metrics(
+        reference, compare_frame, profile, tolerances, algo_results, fusion, alignment_info, process_ms
+    )
+    fusion["region_findings"] = region_findings
+    fusion["run_metrics"] = run_metrics
+    fusion["alignment"] = alignment_info
+
     llm_explain = {}
     want_explain = any(a in get_selected_algorithms(session) for a in LLM_ALGO_IDS | {"llm_explain"})
     if want_explain:
@@ -447,6 +482,9 @@ def run_inspection(
                 "aligned_image_path": aligned_image_path,
                 "diff_region_count": fusion.get("diff_region_count", 0),
                 "comparison_summary": fusion.get("comparison_summary", {}),
+                "run_metrics": fusion.get("run_metrics", {}),
+                "region_findings": fusion.get("region_findings", []),
+                "alignment": fusion.get("alignment", {}),
             }
         ),
         raw_image_path=raw_path,
@@ -487,6 +525,7 @@ def run_inspection(
         "crop_box": crop_box,
         "cropped_image_path": cropped_image_path,
         "aligned_image_path": aligned_image_path,
+        "alignment": alignment_info,
     }
 
 

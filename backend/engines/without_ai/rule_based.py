@@ -235,7 +235,7 @@ def run_template_match(reference: np.ndarray, frame: np.ndarray, config: dict) -
             algorithm_name="Template Matching",
             verdict="ERROR",
             confidence=0.0,
-            parameters=align_params,
+            parameters={**align_params, "alignment_ok": False, "match_score": 0.0},
             error_message="alignment_failed",
         )
     ref_gray = cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY)
@@ -243,8 +243,9 @@ def run_template_match(reference: np.ndarray, frame: np.ndarray, config: dict) -
     h, w = ref_gray.shape
     result = cv2.matchTemplate(aln_gray, ref_gray, cv2.TM_CCOEFF_NORMED)
     _, max_val, _, max_loc = cv2.minMaxLoc(result)
-    threshold = config.get("template_threshold", 0.7)
-    verdict = "PASS" if max_val >= threshold else "FAIL"
+    threshold = float(config.get("template_match_min", config.get("template_threshold", 0.85)))
+    alignment_ok = max_val >= threshold
+    verdict = "PASS" if alignment_ok else "FAIL"
     color = "green" if verdict == "PASS" else "red"
     boxes = [BoundingBox(x=max_loc[0], y=max_loc[1], w=w, h=h, label=verdict, color=color)]
     annotated = _draw_boxes(aligned, boxes)
@@ -255,8 +256,32 @@ def run_template_match(reference: np.ndarray, frame: np.ndarray, config: dict) -
         confidence=float(max_val),
         bounding_boxes=boxes,
         annotated_image_b64=_encode_image(annotated),
-        parameters={"match_score": float(max_val), **align_params},
+        parameters={
+            "match_score": float(max_val),
+            "alignment_ok": alignment_ok,
+            "metrics": {"template_match_score": float(max_val)},
+            **align_params,
+        },
     )
+
+
+def align_with_template_gate(
+    reference: np.ndarray, frame: np.ndarray, config: dict
+) -> tuple[np.ndarray | None, dict[str, Any]]:
+    """Global alignment + template match score gate."""
+    aligned, params = _align_orb(reference, frame)
+    if aligned is None:
+        return None, {**params, "alignment_ok": False, "match_score": 0.0}
+    ref_gray = cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY)
+    aln_gray = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
+    h, w = ref_gray.shape
+    if aln_gray.shape[0] >= h and aln_gray.shape[1] >= w:
+        tm = cv2.matchTemplate(aln_gray, ref_gray, cv2.TM_CCOEFF_NORMED)
+        score = float(cv2.minMaxLoc(tm)[1])
+    else:
+        score = 0.0
+    min_score = float(config.get("template_match_min", config.get("template_threshold", 0.85)))
+    return aligned, {**params, "match_score": score, "alignment_ok": score >= min_score}
 
 
 def run_color_hist(reference: np.ndarray, frame: np.ndarray, config: dict) -> DetectionResult:
@@ -328,53 +353,57 @@ def run_canny_contour(reference: np.ndarray, frame: np.ndarray, config: dict) ->
 
 
 def run_rule_pipeline(reference: np.ndarray, frame: np.ndarray, config: dict) -> DetectionResult:
-    ssim_result = run_ssim(reference, frame, config)
-    color_result = run_color_hist(reference, frame, config)
-    if ssim_result.verdict == "ERROR":
+    from engines.without_ai.extended_cv import run_blob_detection, run_canny_edge, run_contour_analysis
+
+    tm = run_template_match(reference, frame, config)
+    contour = run_contour_analysis(reference, frame, config)
+    canny = run_canny_edge(reference, frame, config)
+    blob = run_blob_detection(reference, frame, config)
+
+    sub_results = [tm, contour, canny, blob]
+    weights = {"template_match": 0.2, "contour_analysis": 0.3, "canny_edge": 0.3, "blob_detection": 0.2}
+    score = 0.0
+    for r in sub_results:
+        if r.verdict == "ERROR":
+            continue
+        w = weights.get(r.algorithm_id, 0.25)
+        score += r.confidence * w
+
+    fails = [r for r in sub_results if r.verdict == "FAIL"]
+    errors = [r for r in sub_results if r.verdict == "ERROR"]
+    threshold = float(config.get("fusion_threshold", 0.65))
+    if errors and len(errors) == len(sub_results):
         return DetectionResult(
             algorithm_id="rule_pipeline",
-            algorithm_name="Rule Pipeline (ORB+SSIM+Color)",
+            algorithm_name="Rule Pipeline (TM+Contour+Canny+Blob)",
             verdict="ERROR",
             confidence=0.0,
-            parameters=ssim_result.parameters,
-            error_message=ssim_result.error_message,
+            parameters=tm.parameters,
+            error_message="alignment_failed",
         )
-    verdict = "FAIL" if ssim_result.verdict == "FAIL" or color_result.verdict == "FAIL" else "PASS"
+    verdict = "FAIL" if fails or score < threshold else "PASS"
     boxes: list[BoundingBox] = []
-    if ssim_result.verdict == "FAIL":
-        boxes.extend([b for b in ssim_result.bounding_boxes if b.color == "red"])
-    if color_result.verdict == "FAIL":
-        for b in color_result.bounding_boxes:
-            if b.color != "red":
-                continue
-            if any(b.x == e.x and b.y == e.y and b.w == e.w and b.h == e.h for e in boxes):
-                continue
-            boxes.append(b)
-    if verdict == "FAIL" and not boxes:
-        boxes = ssim_result.bounding_boxes if ssim_result.verdict == "FAIL" else color_result.bounding_boxes
+    for r in fails:
+        boxes.extend([b for b in r.bounding_boxes if b.color == "red" and b.w < 9000])
     if verdict == "PASS":
         boxes = [BoundingBox(x=0, y=0, w=reference.shape[1], h=reference.shape[0], label="PASS", color="green")]
     aligned, _ = _align_orb(reference, frame)
-    annotated = _draw_boxes(aligned if aligned is not None else frame, boxes)
-    reasons = []
-    if ssim_result.verdict == "FAIL":
-        reasons.append(f"ssim={ssim_result.parameters.get('ssim', 0):.3f}")
-    if color_result.verdict == "FAIL":
-        reasons.append(f"color={color_result.parameters.get('color_similarity', 0):.3f}")
-    confidence = min(ssim_result.confidence, color_result.confidence)
-    defect_count = len([b for b in boxes if b.color == "red"])
+    annotated = _draw_boxes(aligned if aligned is not None else frame, boxes[:20])
     return DetectionResult(
         algorithm_id="rule_pipeline",
-        algorithm_name="Rule Pipeline (ORB+SSIM+Color)",
+        algorithm_name="Rule Pipeline (TM+Contour+Canny+Blob)",
         verdict=verdict,
-        confidence=confidence,
-        bounding_boxes=boxes,
+        confidence=round(score, 4),
+        bounding_boxes=boxes[:20],
         annotated_image_b64=_encode_image(annotated),
         parameters={
-            "ssim": ssim_result.parameters.get("ssim"),
-            "color_similarity": color_result.parameters.get("color_similarity"),
-            "reasons": reasons,
-            "defect_count": defect_count,
-            "box_count": len(boxes),
+            "weighted_score": round(score, 4),
+            "template_score": tm.parameters.get("match_score"),
+            "defect_count": len(boxes),
+            "metrics": {
+                "template_match": tm.parameters.get("match_score"),
+                "contour": contour.parameters.get("metrics", {}),
+                "canny_defects": contour.parameters.get("defect_count"),
+            },
         },
     )

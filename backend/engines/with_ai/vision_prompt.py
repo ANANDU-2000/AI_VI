@@ -41,4 +41,28 @@ def build_explain_prompt(
 # Legacy — kept for reference; openai_vision should not use verdict prompt
 def build_vision_prompt(product_category: str = "General", defect_types: list[str] | None = None) -> str:
     types_str = ", ".join(defect_types) if defect_types else "scratch, crack, dent"
-    return build_explain_prompt("PASS", 0.0, "unknown", product_category, f"defect types: {types_str}")
+    return build_vision_diff_prompt(product_category, types_str)
+
+
+def build_vision_diff_prompt(product_category: str = "General", defect_types: str = "scratch, crack, dent") -> str:
+    return f"""You are a quality inspection AI. Compare two product images (original golden vs captured) and return ONLY JSON.
+
+Product category: {product_category}
+Expected defect types: {defect_types}
+
+Return JSON:
+{{
+  "verdict": "PASS" | "FAIL",
+  "confidence": 0-100,
+  "product_category": string,
+  "findings": [{{
+    "type": "scratch" | "dent" | "color" | "shape" | "missing" | "foreign" | "crack",
+    "location": "top-left" | "center" | "bottom-right" | string,
+    "severity": "low" | "medium" | "high",
+    "description": string,
+    "bbox_estimate": {{ "x_pct": 0-100, "y_pct": 0-100, "w_pct": 0-100, "h_pct": 0-100 }}
+  }}],
+  "shape_match": "same" | "different",
+  "color_match": "same" | "different",
+  "surface_condition": "clean" | "scratched" | "dirty" | "damaged"
+}}"""

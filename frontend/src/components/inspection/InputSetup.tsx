@@ -1,8 +1,9 @@
 import { CheckCircle, Loader2, Search, Zap } from 'lucide-react';
 import DropZone from '../DropZone';
+import GoldenAnalysisCard from './GoldenAnalysisCard';
 import SetupReviewPanel from './SetupReviewPanel';
 import { theme } from '../../styles/theme';
-import type { AlgorithmInfo, CategoryRecommendations, InputMode, ProductCategory } from '../../types';
+import type { AlgorithmInfo, CategoryRecommendations, GoldenProfileSummary, InputMode, ProductCategory, ToleranceConfig } from '../../types';
 
 const CATEGORY_ICONS: Record<string, string> = {
   'Automotive Parts': '🚗',
@@ -92,6 +93,15 @@ export interface InputSetupProps {
   loading: boolean;
   disabled?: boolean;
   error?: string;
+  goldenSummary: GoldenProfileSummary | null;
+  goldenBuilding: boolean;
+  goldenError?: string | null;
+  profileReady: boolean;
+  onBuildGoldenProfile: () => void;
+  tolerances: ToleranceConfig | null;
+  categoryChecks: Record<string, boolean>;
+  onToleranceChange: (key: keyof ToleranceConfig, value: number) => void;
+  onCategoryCheckChange: (key: string, value: boolean) => void;
 }
 
 export default function InputSetup({
@@ -120,6 +130,15 @@ export default function InputSetup({
   loading,
   disabled,
   error,
+  goldenSummary,
+  goldenBuilding,
+  goldenError,
+  profileReady,
+  onBuildGoldenProfile,
+  tolerances,
+  categoryChecks,
+  onToleranceChange,
+  onCategoryCheckChange,
 }: InputSetupProps) {
   const filteredAlgorithms = algorithms.filter((a) => {
     if (a.mode !== algoTab) return false;
@@ -130,7 +149,7 @@ export default function InputSetup({
   });
 
   const categoryName = categories.find((c) => c.id === categoryId)?.name;
-  const canStart = !!categoryId && !!referenceFile && selected.length > 0 && !loading && !disabled;
+  const canStart = !!categoryId && !!referenceFile && selected.length > 0 && profileReady && !loading && !disabled;
 
   const emptyTabHint =
     algorithms.length === 0
@@ -336,6 +355,15 @@ export default function InputSetup({
                 Remove reference
               </button>
             )}
+            {referenceFile && (
+              <GoldenAnalysisCard
+                summary={goldenSummary}
+                building={goldenBuilding}
+                error={goldenError}
+                onBuild={onBuildGoldenProfile}
+                buildDisabled={goldenBuilding || disabled}
+              />
+            )}
           </div>
 
           <div
@@ -451,6 +479,11 @@ export default function InputSetup({
           referencePreview={referencePreview}
           selected={selected}
           algorithms={algorithms}
+          profileReady={profileReady}
+          tolerances={tolerances}
+          categoryChecks={categoryChecks}
+          onToleranceChange={onToleranceChange}
+          onCategoryCheckChange={onCategoryCheckChange}
           canStart={canStart}
           loading={loading}
           disabled={disabled}

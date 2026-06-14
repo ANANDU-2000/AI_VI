@@ -196,6 +196,66 @@ export interface InspectionSession {
 
 export type InputMode = 'camera' | 'video' | 'image';
 
+export interface GoldenProfileSummary {
+  category_name: string;
+  subcategory?: string;
+  confidence: number;
+  side_count: number;
+  width_px: number;
+  height_px: number;
+  aspect_ratio: number;
+  pixel_area: number;
+  dominant_colors: number[][];
+  edge_segment_count?: number;
+}
+
+export interface ToleranceConfig {
+  contour_area_tolerance_pct: number;
+  color_delta_e_max: number;
+  min_defect_size_px: number;
+  template_match_min: number;
+  ssim_min: number;
+  contour_iou_min: number;
+  fusion_threshold?: number;
+  rule_weight?: number;
+  llm_weight?: number;
+}
+
+export interface RegionFinding {
+  id: string;
+  bbox: { x: number; y: number; w: number; h: number; label?: string; color?: string };
+  type: string;
+  severity: string;
+  area_px2: number;
+  area_pct: number;
+  algorithms: string[];
+  severity_score: number;
+  llm_description?: string;
+  metrics?: Record<string, number>;
+}
+
+export interface RunMetrics {
+  shape_match_pct?: number;
+  contour_iou?: number;
+  area_diff_px2?: number;
+  area_diff_pct?: number;
+  side_count_ref?: number;
+  side_count_cap?: number;
+  min_area_rect_angle_delta?: number;
+  color_delta_e?: number;
+  ssim_score?: number;
+  edge_diff_regions?: number;
+  edge_diff_px?: number;
+  blob_count?: number;
+  llm_finding_count?: number;
+  fusion_confidence?: number;
+  defect_severity?: string;
+  process_time_ms?: number;
+  alignment_ok?: boolean;
+  template_match_score?: number;
+  within_tolerance?: Record<string, boolean>;
+}
+
 export interface WsMessage {
   type: string;
   detection?: Detection;

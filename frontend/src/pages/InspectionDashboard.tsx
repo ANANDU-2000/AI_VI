@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { createSession, detectProductCategory, fetchAdminSettings, fetchAlgorithmsFiltered, fetchCategories, fetchCategoryRecommendations, fetchDetections, fetchMetrics, fetchTickets, inspectImage } from '../api/client';
+import { createSession, detectProductCategory, fetchAdminSettings, fetchAlgorithmsFiltered, fetchCategories, fetchCategoryRecommendations, fetchDetections, fetchMetrics, fetchTickets, inspectImage, previewGoldenProfile } from '../api/client';
 import AlertBanner from '../components/AlertBanner';
 import FusionStrip from '../components/FusionStrip';
 import ProductAlgoCard from '../components/inspection/ProductAlgoCard';
 import AlgorithmFindingsPanel from '../components/inspection/AlgorithmFindingsPanel';
 import DetectionDetailDrawer from '../components/inspection/DetectionDetailDrawer';
 import InspectionMetricsDonut from '../components/inspection/InspectionMetricsDonut';
+import InspectionDeepMetrics from '../components/inspection/InspectionDeepMetrics';
+import RegionDetailPanel from '../components/inspection/RegionDetailPanel';
 import InputSetup from '../components/inspection/InputSetup';
 import LiveInspectionZone from '../components/inspection/LiveInspectionZone';
 import WireframeBottomRow from '../components/inspection/WireframeBottomRow';
@@ -19,7 +21,7 @@ import { playAlert } from '../utils/sound';
 import { buildProductRuns, type ProductRun } from '../utils/productRuns';
 import { buildDifferenceSummary } from '../utils/differenceSummary';
 import { selectDetectionBoxes, selectDetectionBoxesForRun, type CropBox } from '../utils/selectDetectionBoxes';
-import type { AlgorithmInfo, BoundingBox, CategoryRecommendations, Detection as DetectionType, InputMode, InspectionSession, ProductCategory, Ticket, WsMessage } from '../types';
+import type { AlgorithmInfo, BoundingBox, CategoryRecommendations, Detection as DetectionType, GoldenProfileSummary, InputMode, InspectionSession, ProductCategory, RegionFinding, RunMetrics, Ticket, ToleranceConfig, WsMessage } from '../types';
 
 type AlgoTab = 'without_ai' | 'with_ai' | 'combined';
 
@@ -76,6 +78,13 @@ export default function InspectionDashboard() {
   const [latestBoxes, setLatestBoxes] = useState<BoundingBox[]>([]);
   const [cropBox, setCropBox] = useState<CropBox | null>(null);
   const [activeModelLabel, setActiveModelLabel] = useState('');
+  const [goldenSummary, setGoldenSummary] = useState<GoldenProfileSummary | null>(null);
+  const [goldenProfileJson, setGoldenProfileJson] = useState<Record<string, unknown> | null>(null);
+  const [goldenBuilding, setGoldenBuilding] = useState(false);
+  const [goldenError, setGoldenError] = useState<string | null>(null);
+  const [tolerances, setTolerances] = useState<ToleranceConfig | null>(null);
+  const [categoryChecks, setCategoryChecks] = useState<Record<string, boolean>>({});
+  const [selectedRegion, setSelectedRegion] = useState<RegionFinding | null>(null);
 
   const {
     detections,
@@ -237,6 +246,16 @@ export default function InspectionDashboard() {
     [detections, displayRun]
   );
 
+  const runMetrics = useMemo(
+    () => (displayRun?.fusion.parameters?.run_metrics as RunMetrics | undefined) ?? null,
+    [displayRun]
+  );
+
+  const regionFindings = useMemo(
+    () => (displayRun?.fusion.parameters?.region_findings as RegionFinding[] | undefined) ?? [],
+    [displayRun]
+  );
+
   const syncRunSelection = useCallback(
     (run: ProductRun, detection?: DetectionType) => {
       const fresh = recentProductRuns.find((r) => r.runId === run.runId) ?? run;
@@ -266,6 +285,38 @@ export default function InspectionDashboard() {
     setReferenceFile(file);
     setAutoDetectResult(null);
     setAutoDetectError(null);
+    setGoldenSummary(null);
+    setGoldenProfileJson(null);
+    setGoldenError(null);
+    setTolerances(null);
+    setCategoryChecks({});
+  };
+
+  const handleBuildGoldenProfile = async () => {
+    if (!referenceFile) return;
+    setGoldenBuilding(true);
+    setGoldenError(null);
+    try {
+      const includeLlm = selected.includes('openai_vision') || selected.includes('gemini_vision');
+      const result = await previewGoldenProfile(referenceFile, includeLlm);
+      setGoldenSummary(result.summary);
+      setGoldenProfileJson(result.profile);
+      setTolerances(result.tolerances);
+      setCategoryChecks(result.category_checks);
+      const catMatch = categories.find((c) => c.name === result.summary.category_name);
+      if (catMatch) {
+        setCategoryId(catMatch.id);
+        fetchCategoryRecommendations(catMatch.id)
+          .then((rec) => applyRecommendations([...rec.primary, ...(rec.with_ai ?? [])]))
+          .catch(() => undefined);
+      }
+    } catch (e) {
+      setGoldenError(e instanceof Error ? e.message : 'Golden profile build failed');
+      setGoldenSummary(null);
+      setGoldenProfileJson(null);
+    } finally {
+      setGoldenBuilding(false);
+    }
   };
 
   const handleAutoDetect = async () => {
@@ -410,6 +461,10 @@ export default function InspectionDashboard() {
       setError('Upload a reference image');
       return;
     }
+    if (!goldenProfileJson) {
+      setError('Build golden profile before starting');
+      return;
+    }
     if (needsOpenAiKey) {
       setError('OpenAI API key not configured — add key in Settings or deselect GPT-4 Vision');
       return;
@@ -417,7 +472,7 @@ export default function InspectionDashboard() {
     setLoading(true);
     setError('');
     try {
-      const catName = categories.find((c) => c.id === categoryId)?.name;
+      const catName = goldenSummary?.category_name ?? categories.find((c) => c.id === categoryId)?.name;
       if (catName && !sessionStorage.getItem('aivi_session_name')) {
         sessionStorage.setItem('aivi_session_name', catName);
         window.dispatchEvent(new Event('aivi-session-change'));
@@ -427,6 +482,10 @@ export default function InspectionDashboard() {
       form.append('selected_algorithms', selected.join(','));
       form.append('input_mode', inputSource);
       if (categoryId != null) form.append('category_id', String(categoryId));
+      if (goldenSummary?.category_name) form.append('detected_category', goldenSummary.category_name);
+      form.append('golden_profile_json', JSON.stringify(goldenProfileJson));
+      if (tolerances) form.append('tolerance_config_json', JSON.stringify(tolerances));
+      if (Object.keys(categoryChecks).length > 0) form.append('category_checks_json', JSON.stringify(categoryChecks));
       const newSession = await createSession(form);
       sessionStorage.setItem('aivi_session', JSON.stringify(newSession));
       window.dispatchEvent(new Event('aivi-session-change'));
@@ -460,6 +519,11 @@ export default function InspectionDashboard() {
     setSessionTickets([]);
     setLatestBoxes([]);
     setCropBox(null);
+    setGoldenSummary(null);
+    setGoldenProfileJson(null);
+    setGoldenError(null);
+    setTolerances(null);
+    setCategoryChecks({});
   };
 
   const openRunDetail = useCallback(
@@ -555,6 +619,33 @@ export default function InspectionDashboard() {
         <div style={{ flexShrink: 0 }}>
           <InspectionMetricsDonut metrics={metrics} fps={fps} comparisonSummary={comparisonSummary} />
         </div>
+        <div style={{ flexShrink: 0 }}>
+          <InspectionDeepMetrics runMetrics={runMetrics} />
+        </div>
+        {regionFindings.length > 0 && (
+          <div style={{ flexShrink: 0, maxHeight: 80, overflowY: 'auto', fontSize: 10 }}>
+            {regionFindings.slice(0, 6).map((r) => (
+              <button
+                key={r.id}
+                type="button"
+                onClick={() => setSelectedRegion(r)}
+                style={{
+                  display: 'block',
+                  width: '100%',
+                  textAlign: 'left',
+                  padding: '4px 6px',
+                  marginBottom: 2,
+                  border: `1px solid ${theme.colors.border}`,
+                  borderRadius: 4,
+                  background: selectedRegion?.id === r.id ? theme.colors.activeBg : theme.colors.panel,
+                  cursor: 'pointer',
+                }}
+              >
+                {r.type} · {r.area_px2}px² · {r.severity}
+              </button>
+            ))}
+          </div>
+        )}
         <div style={{ flexShrink: 0, minHeight: 0, overflow: 'auto' }}>
           <AlgorithmFindingsPanel
             detections={detections}
@@ -563,6 +654,8 @@ export default function InspectionDashboard() {
             connected={connected}
             hasReference={Boolean(session?.reference_image_path)}
             onLlmClick={handleLlmClick}
+            alignmentOk={runMetrics?.alignment_ok}
+            templateMatchScore={runMetrics?.template_match_score ?? null}
           />
         </div>
       </div>
@@ -627,6 +720,15 @@ export default function InspectionDashboard() {
               loading={loading}
               disabled={needsOpenAiKey}
               error={needsOpenAiKey ? 'OpenAI API key required for selected algorithm' : undefined}
+              goldenSummary={goldenSummary}
+              goldenBuilding={goldenBuilding}
+              goldenError={goldenError}
+              profileReady={!!goldenProfileJson}
+              onBuildGoldenProfile={handleBuildGoldenProfile}
+              tolerances={tolerances}
+              categoryChecks={categoryChecks}
+              onToleranceChange={(key, value) => setTolerances((prev) => (prev ? { ...prev, [key]: value } : prev))}
+              onCategoryCheckChange={(key, value) => setCategoryChecks((prev) => ({ ...prev, [key]: value }))}
             />
           ) : undefined
         }
@@ -672,6 +774,14 @@ export default function InspectionDashboard() {
           setDrawerRun(null);
           setDrawerFocusAlgo(null);
         }}
+      />
+      <RegionDetailPanel
+        region={selectedRegion}
+        referencePath={session?.reference_image_path}
+        capturedPath={displayRun?.rawImagePath ?? displayRun?.alignedImagePath}
+        diffPath={diffPath}
+        heatmapPath={heatPath}
+        onClose={() => setSelectedRegion(null)}
       />
     </PageShell>
   );

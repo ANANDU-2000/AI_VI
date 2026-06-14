@@ -17,6 +17,7 @@ interface DetectionResultSlotProps {
   allDetections?: Detection[];
   boxes?: BoundingBox[];
   regionCount?: number;
+  alignmentOk?: boolean;
 }
 
 function resolveImagePath(run: ProductRun, kind: ResultSlotKind): string | null {
@@ -50,6 +51,7 @@ export default function DetectionResultSlot({
   allDetections = [],
   boxes: boxesOverride,
   regionCount,
+  alignmentOk,
 }: DetectionResultSlotProps) {
   if (!run) {
     return (
@@ -106,6 +108,9 @@ export default function DetectionResultSlot({
           {label}
           {regionCount != null && regionCount > 0 && (
             <span style={{ marginLeft: 6, color: theme.colors.fail, fontFamily: 'monospace' }}>{regionCount} regions</span>
+          )}
+          {alignmentOk && (
+            <span style={{ marginLeft: 6, color: theme.colors.pass, fontSize: 9, textTransform: 'none' }}>Auto-aligned ✓</span>
           )}
         </span>
         <VerdictBadge verdict={run.verdict} />

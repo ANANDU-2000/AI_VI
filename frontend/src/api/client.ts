@@ -131,6 +131,48 @@ export async function detectProductCategory(image: File): Promise<{
   return res.json();
 }
 
+export async function previewGoldenProfile(
+  image: File,
+  includeLlm = false
+): Promise<{
+  status: string;
+  summary: import('../types').GoldenProfileSummary;
+  profile: Record<string, unknown>;
+  tolerances: import('../types').ToleranceConfig;
+  category_checks: Record<string, boolean>;
+  llm_text_profile?: Record<string, unknown> | null;
+}> {
+  const form = new FormData();
+  form.append('image', image);
+  form.append('include_llm', String(includeLlm));
+  const res = await fetch(`${API}/golden-profile/preview`, { method: 'POST', body: form });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error((body as { detail?: string }).detail || 'Golden profile build failed');
+  }
+  return res.json();
+}
+
+export async function patchSessionTolerances(sessionId: number, tolerances: Partial<import('../types').ToleranceConfig>) {
+  const res = await fetchWithRetry(`${API}/sessions/${sessionId}/tolerances`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(tolerances),
+  });
+  if (!res.ok) throw new Error('Failed to update tolerances');
+  return res.json();
+}
+
+export async function patchSessionCategoryChecks(sessionId: number, checks: Record<string, boolean>) {
+  const res = await fetchWithRetry(`${API}/sessions/${sessionId}/category-checks`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ checks }),
+  });
+  if (!res.ok) throw new Error('Failed to update category checks');
+  return res.json();
+}
+
 export function reportsExportCsvUrl(startDate?: string, endDate?: string): string {
   const params = new URLSearchParams();
   if (startDate) params.set('start_date', startDate);
